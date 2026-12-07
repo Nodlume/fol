@@ -1,3 +1,8 @@
+/**
+ * Syntactic operations on first-order ASTs: free-variable collection, capture-avoiding
+ * substitution, structural and alpha equality, and signature/sort checking. Most entry
+ * points accept either raw `Formula | Term` nodes or typed `Expr` wrappers (`NodeInput`).
+ */
 import { allocateVarId, isExpr, isVarExpr } from "./build.js";
 import type { Expr, VarExpr } from "./build.js";
 import { isConstantName, isIdentifier } from "./names.js";
@@ -14,11 +19,19 @@ export function toNode(input: NodeInput): Formula | Term {
   return isExpr(input) ? input.term : (input as Formula | Term);
 }
 
+function unknownKindError(what: string, node: unknown): TypeError {
+  const kind = typeof node === "object" && node !== null ? (node as { kind?: unknown }).kind : undefined;
+  const shown = typeof kind === "string" ? JSON.stringify(kind) : typeof kind;
+  return new TypeError(`Unknown ${what} kind ${shown}`);
+}
+
 /** True if `node` is a term (or `Expr`) rather than a formula. */
 export function isTerm(node: Formula | Term): node is Term;
 export function isTerm(node: NodeInput): node is Term | Expr<any>;
 export function isTerm(node: NodeInput): boolean {
+  if (typeof node !== "object" || node === null) throw new TypeError("Expected an AST node or Expr");
   const raw = toNode(node);
+  if (typeof raw !== "object" || raw === null) throw new TypeError("Expected an AST node");
   return raw.kind === "var" || raw.kind === "fn";
 }
 
@@ -29,41 +42,69 @@ export function freeVarTerms(input: NodeInput): Var[] {
   const node = toNode(input);
   const seen = new Set<string>();
   const out: Var[] = [];
-  const bound: string[] = [];
+  const boundCounts = new Map<string, number>();
 
-  const visitTerm = (t: Term): void => {
-    if (t.kind === "fn") {
-      for (const arg of t.args) visitTerm(arg);
-    } else if (!bound.includes(t.name) && !seen.has(t.name)) {
-      seen.add(t.name);
-      out.push(t);
+  const visitTerm = (rootTerm: Term): void => {
+    const stack: Term[] = [rootTerm];
+    while (stack.length > 0) {
+      const t = stack.pop()!;
+      if (!t || typeof t !== "object") throw new TypeError("Expected a term object");
+      if (t.kind === "fn") {
+        for (let i = t.args.length - 1; i >= 0; i--) stack.push(t.args[i]!);
+      } else if (t.kind === "var") {
+        if ((boundCounts.get(t.name) ?? 0) === 0 && !seen.has(t.name)) {
+          seen.add(t.name);
+          out.push(t);
+        }
+      } else {
+        throw unknownKindError("term", t);
+      }
     }
   };
 
-  const visitFormula = (f: Formula): void => {
-    switch (f.kind) {
-      case "true":
-      case "false":
-        return;
-      case "pred":
-        for (const arg of f.args) visitTerm(arg);
-        return;
-      case "eq":
-        visitTerm(f.left);
-        visitTerm(f.right);
-        return;
-      case "not":
-        visitFormula(f.arg);
-        return;
-      case "forall":
-      case "exists":
-        bound.push(f.var);
-        visitFormula(f.body);
-        bound.pop();
-        return;
-      default:
-        visitFormula(f.left);
-        visitFormula(f.right);
+  const visitFormula = (rootFormula: Formula): void => {
+    type Task = { readonly kind: "f"; readonly f: Formula } | { readonly kind: "unbind"; readonly v: string; readonly prev: number };
+    const stack: Task[] = [{ kind: "f", f: rootFormula }];
+    while (stack.length > 0) {
+      const task = stack.pop()!;
+      if (task.kind === "unbind") {
+        if (task.prev === 0) boundCounts.delete(task.v);
+        else boundCounts.set(task.v, task.prev);
+        continue;
+      }
+      const f = task.f;
+      if (!f || typeof f !== "object") throw new TypeError("Expected a formula object");
+      switch (f.kind) {
+        case "true":
+        case "false":
+          break;
+        case "pred":
+          for (const arg of f.args) visitTerm(arg);
+          break;
+        case "eq":
+          visitTerm(f.left);
+          visitTerm(f.right);
+          break;
+        case "not":
+          stack.push({ kind: "f", f: f.arg });
+          break;
+        case "forall":
+        case "exists": {
+          const prev = boundCounts.get(f.var) ?? 0;
+          boundCounts.set(f.var, prev + 1);
+          stack.push({ kind: "unbind", v: f.var, prev });
+          stack.push({ kind: "f", f: f.body });
+          break;
+        }
+        case "and":
+        case "or":
+        case "implies":
+        case "iff":
+          stack.push({ kind: "f", f: f.right }, { kind: "f", f: f.left });
+          break;
+        default:
+          throw unknownKindError("formula", f);
+      }
     }
   };
 
@@ -135,7 +176,11 @@ export function substitute(node: Term, pairs: SubstInput): Term;
 export function substitute(node: Formula, pairs: SubstInput): Formula;
 export function substitute<T>(node: Expr<T> | Term | Formula, pairs: SubstInput): Expr<T> | Term | Formula {
   const map = toSubstitutionMap(pairs);
-  if (map.size === 0) return node;
+  if (map.size === 0) {
+    // Still validate AST node kinds even on an empty substitution.
+    freeVarTerms(node);
+    return node;
+  }
   if (isExpr(node)) {
     const nextTerm = substTerm(node.term, map);
     return nextTerm === node.term ? node : { kind: "expr", term: nextTerm, sort: node.sort };
@@ -144,10 +189,11 @@ export function substitute<T>(node: Expr<T> | Term | Formula, pairs: SubstInput)
 }
 
 function substTerm(t: Term, map: Substitution): Term {
+  if (!t || typeof t !== "object") throw new TypeError("Expected a term object");
   if (t.kind === "var") {
     const replacement = map.get(t.name);
     if (!replacement) return t;
-    const repSort = replacement.kind === "var" ? replacement.sort : replacement.sort;
+    const repSort = replacement.sort;
     if (repSort !== undefined && repSort !== t.sort) {
       throw new TypeError(
         `sort mismatch in substitution for "${t.label ?? t.name}": expected "${t.sort}", got "${repSort}"`,
@@ -155,6 +201,7 @@ function substTerm(t: Term, map: Substitution): Term {
     }
     return replacement;
   }
+  if (t.kind !== "fn") throw unknownKindError("term", t);
   if (t.args.length === 0) return t;
   let changed = false;
   const nextArgs = t.args.map((arg) => {
@@ -168,116 +215,287 @@ function substTerm(t: Term, map: Substitution): Term {
     : { kind: "fn", name: t.name, args: nextArgs };
 }
 
-function substFormula(f: Formula, map: Substitution): Formula {
-  switch (f.kind) {
-    case "true":
-    case "false":
-      return f;
-    case "pred": {
-      let changed = false;
-      const nextArgs = f.args.map((arg) => {
-        const next = substTerm(arg, map);
-        if (next !== arg) changed = true;
-        return next;
-      });
-      return changed ? { kind: "pred", name: f.name, args: nextArgs } : f;
+function precomputeFreeSets(root: Formula): WeakMap<Formula, ReadonlySet<string>> {
+  const freeByNode = new WeakMap<Formula, ReadonlySet<string>>();
+  const termFree = (rootTerm: Term, acc: Set<string>): void => {
+    const stack: Term[] = [rootTerm];
+    while (stack.length > 0) {
+      const t = stack.pop()!;
+      if (!t || typeof t !== "object") throw new TypeError("Expected a term object");
+      if (t.kind === "var") acc.add(t.name);
+      else if (t.kind === "fn") {
+        for (let i = t.args.length - 1; i >= 0; i--) stack.push(t.args[i]!);
+      } else throw unknownKindError("term", t);
     }
-    case "eq": {
-      const left = substTerm(f.left, map);
-      const right = substTerm(f.right, map);
-      return left === f.left && right === f.right ? f : { kind: "eq", left, right };
-    }
-    case "not": {
-      const arg = substFormula(f.arg, map);
-      return arg === f.arg ? f : { kind: "not", arg };
-    }
-    case "forall":
-    case "exists": {
-      const free = freeVars(f.body);
-      const relevant = new Map<string, Term>();
-      const incoming = new Set<string>();
-      for (const [id, replacement] of map) {
-        if (id === f.var || !free.has(id)) continue;
-        relevant.set(id, replacement);
-        for (const mentioned of freeVars(replacement)) incoming.add(mentioned);
+  };
+
+  const work: Array<{ stage: 0 | 1; f: Formula }> = [{ stage: 0, f: root }];
+  while (work.length > 0) {
+    const cur = work.pop()!;
+    const f = cur.f;
+    if (!f || typeof f !== "object") throw new TypeError("Expected a formula object");
+    if (freeByNode.has(f)) continue;
+    if (cur.stage === 1) {
+      let res: Set<string>;
+      if (f.kind === "not") {
+        res = new Set(freeByNode.get(f.arg)!);
+      } else if (f.kind === "forall" || f.kind === "exists") {
+        res = new Set(freeByNode.get(f.body)!);
+        res.delete(f.var);
+      } else {
+        const bin = f as Extract<Formula, { kind: "and" | "or" | "implies" | "iff" }>;
+        res = new Set(freeByNode.get(bin.left)!);
+        for (const id of freeByNode.get(bin.right)!) res.add(id);
       }
-      if (relevant.size === 0) return f;
-      if (!incoming.has(f.var)) {
-        const body = substFormula(f.body, relevant);
-        return body === f.body
-          ? f
-          : f.label !== undefined
-            ? { kind: f.kind, var: f.var, sort: f.sort, label: f.label, body }
-            : { kind: f.kind, var: f.var, sort: f.sort, body };
-      }
-      const renamed = allocateVarId(new Set([...free, ...incoming, f.var]));
-      const renamedVar: Var =
-        f.label !== undefined
-          ? { kind: "var", name: renamed, sort: f.sort, label: f.label }
-          : { kind: "var", name: renamed, sort: f.sort };
-      relevant.set(f.var, renamedVar);
-      const body = substFormula(f.body, relevant);
-      return f.label !== undefined
-        ? { kind: f.kind, var: renamed, sort: f.sort, label: f.label, body }
-        : { kind: f.kind, var: renamed, sort: f.sort, body };
+      freeByNode.set(f, res);
+      continue;
     }
-    default: {
-      const left = substFormula(f.left, map);
-      const right = substFormula(f.right, map);
-      return left === f.left && right === f.right ? f : { kind: f.kind, left, right };
+    switch (f.kind) {
+      case "true":
+      case "false":
+        freeByNode.set(f, new Set());
+        break;
+      case "pred": {
+        const res = new Set<string>();
+        for (const arg of f.args) termFree(arg, res);
+        freeByNode.set(f, res);
+        break;
+      }
+      case "eq": {
+        const res = new Set<string>();
+        termFree(f.left, res);
+        termFree(f.right, res);
+        freeByNode.set(f, res);
+        break;
+      }
+      case "not":
+        work.push({ stage: 1, f }, { stage: 0, f: f.arg });
+        break;
+      case "forall":
+      case "exists":
+        work.push({ stage: 1, f }, { stage: 0, f: f.body });
+        break;
+      case "and":
+      case "or":
+      case "implies":
+      case "iff":
+        work.push({ stage: 1, f }, { stage: 0, f: f.right }, { stage: 0, f: f.left });
+        break;
+      default:
+        throw unknownKindError("formula", f);
     }
   }
+  return freeByNode;
+}
+
+function substFormula(f: Formula, map: Substitution): Formula {
+  const freeByNode = precomputeFreeSets(f);
+  const replacementFreeCache = new WeakMap<Term, ReadonlySet<string>>();
+  const freeOfReplacement = (t: Term): ReadonlySet<string> => {
+    let s = replacementFreeCache.get(t);
+    if (!s) {
+      s = freeVars(t);
+      replacementFreeCache.set(t, s);
+    }
+    return s;
+  };
+
+  type SubstFrame =
+    | { stage: 0; node: Formula; curMap: Substitution }
+    | { stage: 1; kind: "not"; orig: Extract<Formula, { kind: "not" }> }
+    | { stage: 1; kind: "quant"; orig: Extract<Formula, { kind: "forall" | "exists" }>; varName: string }
+    | { stage: 1; kind: "bin"; orig: Extract<Formula, { kind: "and" | "or" | "implies" | "iff" }> };
+
+  const work: SubstFrame[] = [{ stage: 0, node: f, curMap: map }];
+  const results: Formula[] = [];
+
+  while (work.length > 0) {
+    const frame = work.pop()!;
+    if (frame.stage === 1) {
+      if (frame.kind === "not") {
+        const arg = results.pop()!;
+        results.push(arg === frame.orig.arg ? frame.orig : { kind: "not", arg });
+      } else if (frame.kind === "quant") {
+        const body = results.pop()!;
+        const orig = frame.orig;
+        if (frame.varName === orig.var && body === orig.body) {
+          results.push(orig);
+        } else {
+          results.push(
+            orig.label !== undefined
+              ? { kind: orig.kind, var: frame.varName, sort: orig.sort, label: orig.label, body }
+              : { kind: orig.kind, var: frame.varName, sort: orig.sort, body },
+          );
+        }
+      } else {
+        const right = results.pop()!;
+        const left = results.pop()!;
+        const orig = frame.orig;
+        results.push(left === orig.left && right === orig.right ? orig : { kind: orig.kind, left, right });
+      }
+      continue;
+    }
+
+    const { node, curMap } = frame;
+    switch (node.kind) {
+      case "true":
+      case "false":
+        results.push(node);
+        break;
+      case "pred": {
+        let changed = false;
+        const nextArgs = node.args.map((arg) => {
+          const next = substTerm(arg, curMap);
+          if (next !== arg) changed = true;
+          return next;
+        });
+        results.push(changed ? { kind: "pred", name: node.name, args: nextArgs } : node);
+        break;
+      }
+      case "eq": {
+        const left = substTerm(node.left, curMap);
+        const right = substTerm(node.right, curMap);
+        results.push(left === node.left && right === node.right ? node : { kind: "eq", left, right });
+        break;
+      }
+      case "not":
+        work.push({ stage: 1, kind: "not", orig: node }, { stage: 0, node: node.arg, curMap });
+        break;
+      case "forall":
+      case "exists": {
+        const free = freeByNode.get(node.body) ?? freeVars(node.body);
+        const relevant = new Map<string, Term>();
+        const incoming = new Set<string>();
+        for (const [id, replacement] of curMap) {
+          if (id === node.var || !free.has(id)) continue;
+          relevant.set(id, replacement);
+          for (const mentioned of freeOfReplacement(replacement)) incoming.add(mentioned);
+        }
+        if (relevant.size === 0) {
+          results.push(node);
+          break;
+        }
+        if (!incoming.has(node.var)) {
+          work.push(
+            { stage: 1, kind: "quant", orig: node, varName: node.var },
+            { stage: 0, node: node.body, curMap: relevant },
+          );
+          break;
+        }
+        const avoid = new Set<string>(free);
+        for (const id of incoming) avoid.add(id);
+        avoid.add(node.var);
+        const renamed = allocateVarId(avoid);
+        const renamedVar: Var =
+          node.label !== undefined
+            ? { kind: "var", name: renamed, sort: node.sort, label: node.label }
+            : { kind: "var", name: renamed, sort: node.sort };
+        relevant.set(node.var, renamedVar);
+        work.push(
+          { stage: 1, kind: "quant", orig: node, varName: renamed },
+          { stage: 0, node: node.body, curMap: relevant },
+        );
+        break;
+      }
+      case "and":
+      case "or":
+      case "implies":
+      case "iff":
+        work.push(
+          { stage: 1, kind: "bin", orig: node },
+          { stage: 0, node: node.right, curMap },
+          { stage: 0, node: node.left, curMap },
+        );
+        break;
+      default:
+        throw unknownKindError("formula", node);
+    }
+  }
+
+  return results[0]!;
 }
 
 // ── Structural & Alpha Equality ─────────────────────────────────────────────
 
-/** Structural equality: exact AST shape, including variable identifiers and sort annotations. */
+/**
+ * Structural equality: exact AST shape, including variable identifiers and sort annotations.
+ * Display `label`s on variables and quantifiers are not compared.
+ */
+const VALID_NODE_KINDS = new Set([
+  "var",
+  "fn",
+  "true",
+  "false",
+  "pred",
+  "eq",
+  "not",
+  "and",
+  "or",
+  "implies",
+  "iff",
+  "forall",
+  "exists",
+]);
+
 export function equals(aInput: NodeInput, bInput: NodeInput): boolean {
-  const a = toNode(aInput);
-  const b = toNode(bInput);
-  if (a === b) return true;
-  if (a.kind !== b.kind) return false;
-  switch (a.kind) {
-    case "true":
-    case "false":
-      return true;
-    case "var": {
-      const other = b as typeof a;
-      return a.name === other.name && a.sort === other.sort;
-    }
-    case "fn": {
-      const other = b as typeof a;
-      return (
-        a.name === other.name &&
-        a.sort === other.sort &&
-        a.args.length === other.args.length &&
-        a.args.every((arg, i) => equals(arg, other.args[i]!))
-      );
-    }
-    case "pred": {
-      const other = b as typeof a;
-      return (
-        a.name === other.name &&
-        a.args.length === other.args.length &&
-        a.args.every((arg, i) => equals(arg, other.args[i]!))
-      );
-    }
-    case "eq": {
-      const other = b as typeof a;
-      return equals(a.left, other.left) && equals(a.right, other.right);
-    }
-    case "not":
-      return equals(a.arg, (b as typeof a).arg);
-    case "forall":
-    case "exists": {
-      const other = b as typeof a;
-      return a.var === other.var && a.sort === other.sort && equals(a.body, other.body);
-    }
-    default: {
-      const other = b as typeof a;
-      return equals(a.left, other.left) && equals(a.right, other.right);
+  const stack: Array<[Formula | Term, Formula | Term]> = [[toNode(aInput), toNode(bInput)]];
+  while (stack.length > 0) {
+    const [a, b] = stack.pop()!;
+    if (!a || typeof a !== "object") throw new TypeError("Expected an AST node");
+    if (!b || typeof b !== "object") throw new TypeError("Expected an AST node");
+    if (typeof a.kind !== "string" || !VALID_NODE_KINDS.has(a.kind)) throw unknownKindError("AST", a);
+    if (typeof b.kind !== "string" || !VALID_NODE_KINDS.has(b.kind)) throw unknownKindError("AST", b);
+    if (a === b) continue;
+    if (a.kind !== b.kind) return false;
+    switch (a.kind) {
+      case "true":
+      case "false":
+        break;
+      case "var": {
+        const other = b as typeof a;
+        if (a.name !== other.name || a.sort !== other.sort) return false;
+        break;
+      }
+      case "fn": {
+        const other = b as typeof a;
+        if (a.name !== other.name || a.sort !== other.sort || a.args.length !== other.args.length) return false;
+        for (let i = a.args.length - 1; i >= 0; i--) stack.push([a.args[i]!, other.args[i]!]);
+        break;
+      }
+      case "pred": {
+        const other = b as typeof a;
+        if (a.name !== other.name || a.args.length !== other.args.length) return false;
+        for (let i = a.args.length - 1; i >= 0; i--) stack.push([a.args[i]!, other.args[i]!]);
+        break;
+      }
+      case "eq": {
+        const other = b as typeof a;
+        stack.push([a.right, other.right], [a.left, other.left]);
+        break;
+      }
+      case "not":
+        stack.push([a.arg, (b as typeof a).arg]);
+        break;
+      case "forall":
+      case "exists": {
+        const other = b as typeof a;
+        if (a.var !== other.var || a.sort !== other.sort) return false;
+        stack.push([a.body, other.body]);
+        break;
+      }
+      case "and":
+      case "or":
+      case "implies":
+      case "iff": {
+        const other = b as typeof a;
+        stack.push([a.right, other.right], [a.left, other.left]);
+        break;
+      }
+      default:
+        throw unknownKindError("AST", a);
     }
   }
+  return true;
 }
 
 /**
@@ -290,39 +508,75 @@ export function key(input: NodeInput): string {
   const q = (s: string): string => JSON.stringify(s);
 
   const termKey = (t: Term): string => {
+    if (!t || typeof t !== "object") throw new TypeError("Expected a term object");
     if (t.kind === "fn") {
       const sortTag = t.sort !== undefined ? `:${q(t.sort)}` : "";
       return `${q(t.name)}${sortTag}(${t.args.map(termKey).join(",")})`;
     }
+    if (t.kind !== "var") throw unknownKindError("term", t);
     const index = bound.lastIndexOf(t.name);
     return index === -1 ? `?${q(t.name)}:${q(t.sort)}` : `#${bound.length - 1 - index}`;
   };
 
-  const formulaKey = (f: Formula): string => {
+  if (isTerm(node)) return termKey(node);
+
+  type KeyFrame =
+    | { stage: 0; f: Formula }
+    | { stage: 1; kind: "not" }
+    | { stage: 1; kind: "quant"; qTag: string; sort: string }
+    | { stage: 1; kind: "bin"; op: string };
+
+  const work: KeyFrame[] = [{ stage: 0, f: node }];
+  const out: string[] = [];
+  while (work.length > 0) {
+    const frame = work.pop()!;
+    if (frame.stage === 1) {
+      if (frame.kind === "not") {
+        out.push(`~(${out.pop()!})`);
+      } else if (frame.kind === "quant") {
+        bound.pop();
+        out.push(`${frame.qTag}:${q(frame.sort)}(${out.pop()!})`);
+      } else {
+        const r = out.pop()!;
+        const l = out.pop()!;
+        out.push(`${frame.op}(${l},${r})`);
+      }
+      continue;
+    }
+    const f = frame.f;
+    if (!f || typeof f !== "object") throw new TypeError("Expected a formula object");
     switch (f.kind) {
       case "true":
-        return "T";
+        out.push("T");
+        break;
       case "false":
-        return "F";
+        out.push("F");
+        break;
       case "pred":
-        return `P${q(f.name)}(${f.args.map(termKey).join(",")})`;
+        out.push(`P${q(f.name)}(${f.args.map(termKey).join(",")})`);
+        break;
       case "eq":
-        return `=(${termKey(f.left)},${termKey(f.right)})`;
+        out.push(`=(${termKey(f.left)},${termKey(f.right)})`);
+        break;
       case "not":
-        return `~(${formulaKey(f.arg)})`;
+        work.push({ stage: 1, kind: "not" }, { stage: 0, f: f.arg });
+        break;
       case "forall":
-      case "exists": {
+      case "exists":
         bound.push(f.var);
-        const body = formulaKey(f.body);
-        bound.pop();
-        return `${f.kind === "forall" ? "A" : "E"}:${q(f.sort)}(${body})`;
-      }
+        work.push({ stage: 1, kind: "quant", qTag: f.kind === "forall" ? "A" : "E", sort: f.sort }, { stage: 0, f: f.body });
+        break;
+      case "and":
+      case "or":
+      case "implies":
+      case "iff":
+        work.push({ stage: 1, kind: "bin", op: f.kind }, { stage: 0, f: f.right }, { stage: 0, f: f.left });
+        break;
       default:
-        return `${f.kind}(${formulaKey(f.left)},${formulaKey(f.right)})`;
+        throw unknownKindError("formula", f);
     }
-  };
-
-  return isTerm(node) ? termKey(node) : formulaKey(node);
+  }
+  return out[0]!;
 }
 
 /** Equality up to bound-variable renaming (`∀x: S. P(x)` equals `∀y: S. P(y)`). */
@@ -333,8 +587,13 @@ export function alphaEquals(a: NodeInput, b: NodeInput): boolean {
 // ── Signature & Sort Checking ───────────────────────────────────────────────
 
 /**
- * Validates identifier legality, arities, and sort consistency across terms, predicates,
- * equalities, and quantifiers. Reports at most one diagnostic per `(code, symbol)` pair.
+ * Collects diagnostics for `input` instead of throwing; an empty array means nothing was found.
+ * Without `sig`, it checks name legality and variable sort consistency: a bound occurrence must
+ * match its binder's sort, a free variable must keep one sort, and equality sides must agree
+ * when both sorts are known. With `sig`, it also reports undeclared sorts and symbols, functions
+ * used as predicates (and vice versa), arity mismatches, and argument or return sorts that differ
+ * from the declaration. Reports at most one diagnostic per `(code, symbol)` pair, so later
+ * problems with the same code on the same symbol are dropped.
  */
 export function check(input: NodeInput, sig?: Signature): Diagnostic[] {
   const node = toNode(input);
@@ -369,6 +628,10 @@ export function check(input: NodeInput, sig?: Signature): Diagnostic[] {
   };
 
   const visitTerm = (t: Term): string | undefined => {
+    if (!t || typeof t !== "object") {
+      report("malformed", "", "Expected a term object");
+      return undefined;
+    }
     if (t.kind === "var") {
       if (!isIdentifier(t.name)) {
         report("invalid-name", t.name, `"${t.name}" is not a valid variable identifier`);
@@ -403,6 +666,12 @@ export function check(input: NodeInput, sig?: Signature): Diagnostic[] {
         freeSortById.set(t.name, t.sort);
       }
       return t.sort;
+    }
+
+    if (t.kind !== "fn") {
+      const k = typeof (t as { kind?: unknown }).kind === "string" ? (t as { kind: string }).kind : "";
+      report("malformed", k, `Unknown term kind ${JSON.stringify(k)}`);
+      return undefined;
     }
 
     const isConst = t.args.length === 0;
@@ -450,73 +719,93 @@ export function check(input: NodeInput, sig?: Signature): Diagnostic[] {
     return decl.ret;
   };
 
-  const visitFormula = (f: Formula): void => {
-    switch (f.kind) {
-      case "true":
-      case "false":
-        return;
-      case "pred": {
-        if (!isIdentifier(f.name)) {
-          report("invalid-name", f.name, `"${f.name}" is not a valid predicate name`);
-        }
-        const paramSorts = sig?.preds.get(f.name);
-        if (sig && !paramSorts) {
-          if (sig.fns.has(f.name)) {
-            report("wrong-kind", f.name, `"${f.name}" is declared as a function but used as a predicate`);
-          } else {
-            report("unknown-symbol", f.name, `"${f.name}" is not declared in the signature`);
+  const visitFormula = (rootFormula: Formula): void => {
+    type CheckTask = { readonly kind: "f"; readonly f: Formula } | { readonly kind: "pop" };
+    const stack: CheckTask[] = [{ kind: "f", f: rootFormula }];
+    while (stack.length > 0) {
+      const task = stack.pop()!;
+      if (task.kind === "pop") {
+        boundStack.pop();
+        continue;
+      }
+      const f = task.f;
+      if (!f || typeof f !== "object") {
+        report("malformed", "", "Expected a formula object");
+        continue;
+      }
+      switch (f.kind) {
+        case "true":
+        case "false":
+          break;
+        case "pred": {
+          if (!isIdentifier(f.name)) {
+            report("invalid-name", f.name, `"${f.name}" is not a valid predicate name`);
           }
-        } else if (paramSorts && paramSorts.length !== f.args.length) {
-          report(
-            "arity-mismatch",
-            f.name,
-            `"${f.name}" takes ${paramSorts.length} argument${paramSorts.length === 1 ? "" : "s"}, got ${f.args.length}`,
-          );
-        }
-        const argSorts = f.args.map(visitTerm);
-        if (paramSorts && paramSorts.length === f.args.length) {
-          for (let i = 0; i < argSorts.length; i++) {
-            const actual = argSorts[i];
-            const expected = paramSorts[i]!;
-            if (actual !== undefined && actual !== expected) {
-              report(
-                "sort-mismatch",
-                f.name,
-                `Argument ${i + 1} of "${f.name}" has sort "${actual}", expected "${expected}"`,
-              );
+          const paramSorts = sig?.preds.get(f.name);
+          if (sig && !paramSorts) {
+            if (sig.fns.has(f.name)) {
+              report("wrong-kind", f.name, `"${f.name}" is declared as a function but used as a predicate`);
+            } else {
+              report("unknown-symbol", f.name, `"${f.name}" is not declared in the signature`);
+            }
+          } else if (paramSorts && paramSorts.length !== f.args.length) {
+            report(
+              "arity-mismatch",
+              f.name,
+              `"${f.name}" takes ${paramSorts.length} argument${paramSorts.length === 1 ? "" : "s"}, got ${f.args.length}`,
+            );
+          }
+          const argSorts = f.args.map(visitTerm);
+          if (paramSorts && paramSorts.length === f.args.length) {
+            for (let i = 0; i < argSorts.length; i++) {
+              const actual = argSorts[i];
+              const expected = paramSorts[i]!;
+              if (actual !== undefined && actual !== expected) {
+                report(
+                  "sort-mismatch",
+                  f.name,
+                  `Argument ${i + 1} of "${f.name}" has sort "${actual}", expected "${expected}"`,
+                );
+              }
             }
           }
+          break;
         }
-        return;
+        case "eq": {
+          const leftSort = visitTerm(f.left);
+          const rightSort = visitTerm(f.right);
+          if (leftSort !== undefined && rightSort !== undefined && leftSort !== rightSort) {
+            report("sort-mismatch", "=", `Equality compares sort "${leftSort}" with "${rightSort}"`);
+          }
+          break;
+        }
+        case "not":
+          stack.push({ kind: "f", f: f.arg });
+          break;
+        case "forall":
+        case "exists": {
+          if (!isIdentifier(f.var)) {
+            report("invalid-name", f.var, `"${f.var}" is not a valid variable identifier`);
+          }
+          if (f.label !== undefined && !isIdentifier(f.label)) {
+            report("invalid-name", f.label, `"${f.label}" is not a valid variable label`);
+          }
+          checkSortName(f.sort);
+          boundStack.push({ id: f.var, sort: f.sort });
+          stack.push({ kind: "pop" }, { kind: "f", f: f.body });
+          break;
+        }
+        case "and":
+        case "or":
+        case "implies":
+        case "iff":
+          stack.push({ kind: "f", f: f.right }, { kind: "f", f: f.left });
+          break;
+        default: {
+          const k = typeof (f as { kind?: unknown }).kind === "string" ? (f as { kind: string }).kind : "";
+          report("malformed", k, `Unknown formula kind ${JSON.stringify(k)}`);
+        }
       }
-      case "eq": {
-        const leftSort = visitTerm(f.left);
-        const rightSort = visitTerm(f.right);
-        if (leftSort !== undefined && rightSort !== undefined && leftSort !== rightSort) {
-          report("sort-mismatch", "=", `Equality compares sort "${leftSort}" with "${rightSort}"`);
-        }
-        return;
-      }
-      case "not":
-        visitFormula(f.arg);
-        return;
-      case "forall":
-      case "exists": {
-        if (!isIdentifier(f.var)) {
-          report("invalid-name", f.var, `"${f.var}" is not a valid variable identifier`);
-        }
-        if (f.label !== undefined && !isIdentifier(f.label)) {
-          report("invalid-name", f.label, `"${f.label}" is not a valid variable label`);
-        }
-        checkSortName(f.sort);
-        boundStack.push({ id: f.var, sort: f.sort });
-        visitFormula(f.body);
-        boundStack.pop();
-        return;
-      }
-      default:
-        visitFormula(f.left);
-        visitFormula(f.right);
     }
   };
 

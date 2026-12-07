@@ -8,7 +8,8 @@ import {
   top, bottom, not, and, or, implies, iff, eq, neq, forall, exists,
   freeVars, freeVarTerms, isClosed, subst, substitute, equals, alphaEquals, key, check,
   print, tptpProblem,
-  defineModel, assign, evaluate, queryAssignments, counterexamples,
+  defineModel, assign, evaluate, queryAssignments, counterexamples, BudgetExceededError,
+  decodeFormula,
 } from "@quokkaquery/fol";
 ```
 
@@ -50,12 +51,17 @@ type DiagnosticCode =
   | "wrong-kind"
   | "arity-mismatch"
   | "sort-mismatch"
-  | "invalid-name";
+  | "invalid-name"
+  | "malformed"        // decodeFormula: missing/mistyped field, unknown kind, too deep
+  | "free-variable";   // decodeFormula with requireClosed
+
+type DiagnosticPath = readonly (string | number)[];
 
 interface Diagnostic {
   readonly code: DiagnosticCode;
   readonly symbol: string;
   readonly message: string;
+  readonly path?: DiagnosticPath;  // set by decodeFormula for "malformed"
 }
 ```
 
@@ -193,7 +199,7 @@ type PrintStyle = "ascii" | "unicode" | "latex" | "tptp";
 interface PrintOptions { readonly style?: PrintStyle }
 
 function print(node: NodeInput, options?: PrintOptions): string;
-function tptpProblem(problem: { axioms?: readonly Formula[]; conjecture?: Formula }): string;
+function tptpProblem(problem: { axioms?: readonly Formula[]; conjecture?: Formula; signature?: Signature }): string;
 ```
 
 - Variables render using `label ?? name`, automatically disambiguating distinct variable IDs that share a display label in overlapping scopes (`forall x x1. Likes(x, x1)`).
@@ -209,10 +215,11 @@ interface ModelOptions {
 }
 
 class FiniteModel {
-  domain<T>(s: Sort<T>, elements: readonly T[]): FiniteModel;
+  domain<T>(s: Sort<T>, elements: readonly NoInfer<T>[]): FiniteModel;
   const<T>(sym: ConstSym<T>, value: NoInfer<T>): FiniteModel;
-  fn<Args extends readonly unknown[], Ret>(sym: FnSym<Args, Ret>, impl: (...args: Args) => Ret): FiniteModel;
-  pred<Args extends readonly unknown[]>(sym: PredSym<Args>, impl: (...args: Args) => boolean): FiniteModel;
+  fn<Args extends readonly unknown[], Ret>(sym: FnSym<Args, Ret>, impl: (...args: NoInfer<Args>) => NoInfer<Ret>): FiniteModel;
+  pred<Args extends readonly unknown[]>(sym: PredSym<Args>, impl: (...args: NoInfer<Args>) => boolean): FiniteModel;
+  relation<Args extends readonly unknown[]>(sym: PredSym<Args>, tuples: Iterable<Readonly<NoInfer<Args>>>): FiniteModel;
   hasSort(s: Sort<any>): boolean;
   getDomain<T>(s: Sort<T>): readonly T[];
 }
@@ -222,7 +229,22 @@ function defineModel(options?: ModelOptions): FiniteModel;
 interface VarBinding<out T = unknown> { readonly variable: VarExpr<T>; readonly value: T }
 function assign<T>(variable: VarExpr<T>, value: NoInfer<T>): VarBinding<T>;
 
-function evaluate(formula: Formula, model: FiniteModel, bindings?: readonly VarBinding[]): boolean;
+interface BudgetOptions {
+  readonly maxSteps?: number;   // steps = formula nodes evaluated + candidate values tried; default unlimited
+  readonly timeoutMs?: number;  // wall clock from the start of the call; default unlimited
+}
+class BudgetExceededError extends Error {
+  readonly steps: number;
+  readonly reason: "steps" | "time";
+}
+
+// Throws BudgetExceededError when the budget runs out.
+function evaluate(
+  formula: Formula,
+  model: FiniteModel,
+  bindings?: readonly VarBinding[],
+  options?: BudgetOptions,
+): boolean;
 
 type VarsTuple<Vars extends readonly VarExpr<any>[]> = {
   -readonly [I in keyof Vars]: Vars[I] extends VarExpr<infer T> ? T : never;
@@ -230,30 +252,56 @@ type VarsTuple<Vars extends readonly VarExpr<any>[]> = {
 interface QueryAssignmentsResult<Row extends readonly unknown[]> {
   readonly rows: Row[];
   readonly total: number;
-  readonly truncated: boolean;
+  readonly truncated: boolean;   // total > limit
+  readonly exhausted: boolean;   // budget ran out; rows/total cover only what was searched
+  readonly steps: number;
 }
 function queryAssignments<const Vars extends readonly VarExpr<any>[]>(
   vars: Vars,
   formula: Formula,
   model: FiniteModel,
-  options?: { limit?: number },
+  options?: { limit?: number } & BudgetOptions,   // limit default 100
 ): QueryAssignmentsResult<VarsTuple<Vars>>;
 
 interface CounterexampleResult {
-  readonly holds: boolean;
+  readonly holds: boolean | undefined;  // undefined: budget ran out before any violation was found
   readonly checked: number;
   readonly violations: Record<string, unknown>[];
   readonly tuples: unknown[][];
   readonly truncated: boolean;
+  readonly exhausted: boolean;
+  readonly steps: number;
 }
 function counterexamples(
   sentence: Formula,
   model: FiniteModel,
-  options?: { limit?: number },
+  options?: { limit?: number } & BudgetOptions,   // limit default 25
 ): CounterexampleResult;
 ```
 
-- `FiniteModel` is immutable: `.domain`, `.const`, `.fn`, and `.pred` return new `FiniteModel` instances, and domain membership is checked via `Object.is` (supporting numbers, literal unions, strings, booleans, and object references).
+- `FiniteModel` is immutable: `.domain`, `.const`, `.fn`, `.pred` and `.relation` return new `FiniteModel` instances, and domain membership is checked via `Object.is` (supporting numbers, literal unions, strings, booleans, and object references).
+- `.relation(P, tuples)` interprets `P` as a finite set of tuples. Every value must be in its sort's domain; duplicates are ignored. A later `.pred` or `.relation` for the same symbol replaces it.
+- `queryAssignments` checks each top-level conjunct as soon as its variables are bound. When a top-level conjunct is a relation atom whose arguments are variables or closed terms, its variables take candidate values from the stored tuples that match the values bound so far (an index nested-loop join), and variables are ordered by estimated candidate count. Cost then follows the size of the relations, not the product of the domain sizes. Relation atoms nested under quantifiers, negation or disjunction are evaluated as membership tests. `counterexamples` uses the same search for the premise of `∀… P → Q`.
+- Budgets: `evaluate` throws `BudgetExceededError`; `queryAssignments` and `counterexamples` return what they found with `exhausted: true`. The clock is read every 256 steps, so `timeoutMs` is approximate.
+
+## Decoding (`decode.ts`)
+
+```ts
+interface DecodeOptions {
+  readonly requireClosed?: boolean;   // default false: report free variables as "free-variable"
+  readonly maxDepth?: number;         // default 256: deeper (or cyclic) input is "malformed"
+  readonly maxNodes?: number;         // default 10_000: caps total AST nodes across shared DAGs
+  readonly maxDiagnostics?: number;   // default 256: caps collected diagnostics
+}
+type DecodeResult =
+  | { readonly ok: true; readonly formula: Formula }
+  | { readonly ok: false; readonly diagnostics: Diagnostic[] };
+
+function decodeFormula(input: unknown, signature?: Signature, options?: DecodeOptions): DecodeResult;
+```
+
+- Validates untyped input (for example from `JSON.parse`, storage, or a language model) against the AST shapes, collecting every structural problem with its `path`, then runs `check(formula, signature)`. Never throws on bad input.
+- The returned formula is rebuilt from known fields only; extra properties are dropped.
 
 ## Identifier Helpers (`names.ts`)
 

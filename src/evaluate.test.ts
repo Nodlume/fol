@@ -167,7 +167,8 @@ describe("queryAssignments and counterexamples", () => {
     const query = and(Tool(t), BlogPost(b), not(Published(b)), linksTo(b, t));
     const res = queryAssignments([t, b], query, TrackedModel);
 
-    expect(res).toEqual({
+    expect(res).toMatchObject({
+      exhausted: false,
       rows: [["/tools/unit-circle-calculator", "/blog/trig-draft"]],
       total: 1,
       truncated: false,
@@ -194,7 +195,8 @@ describe("queryAssignments and counterexamples", () => {
         exists(Page, "b", (b) => and(BlogPost(b), Published(b), linksTo(b, t))),
       ),
     );
-    expect(counterexamples(invariant, SITE_MODEL)).toEqual({
+    expect(counterexamples(invariant, SITE_MODEL)).toMatchObject({
+      exhausted: false,
       holds: false,
       checked: 2,
       violations: [{ t: "/tools/unit-circle-calculator" }],
@@ -203,7 +205,8 @@ describe("queryAssignments and counterexamples", () => {
     });
 
     const holdsInvariant = forall(Page, "t", (t) => implies(Tool(t), HighTraffic(t)));
-    expect(counterexamples(holdsInvariant, SITE_MODEL)).toEqual({
+    expect(counterexamples(holdsInvariant, SITE_MODEL)).toMatchObject({
+      exhausted: false,
       holds: true,
       checked: 2,
       violations: [],
@@ -216,7 +219,8 @@ describe("queryAssignments and counterexamples", () => {
       forall(Nat, "x", (n) => implies(Age(p, n), eq(n, two))),
     );
     const report = counterexamples(nonImplication, GREEK_MODEL);
-    expect(report).toEqual({
+    expect(report).toMatchObject({
+      exhausted: false,
       holds: false,
       checked: 2,
       violations: [{ x: "plato", x1: 1 }],

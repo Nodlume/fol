@@ -9,6 +9,9 @@
 - **Four output styles**: `print` renders minimal-parenthesis ASCII, Unicode (`∀`, `∃`, `∧`, `∨`, `→`, `↔`, `≠`), LaTeX math mode, and TPTP FOF (`tptpProblem`) for external provers such as Vampire or E.
 - **Core syntactic operations**: `freeVars`, `freeVarTerms`, `isClosed`, simultaneous capture-avoiding `substitute`, structural `equals`, sort-sensitive `alphaEquals` / `key`, and static signature + sort validation (`check`).
 - **Typed finite-model evaluation**: fluent `defineModel()` over real TypeScript values (`number`, literal unions, strings, booleans, object references via `Object.is`), `evaluate`, relational `queryAssignments` with early conjunct pruning, and `counterexamples` witness extraction.
+- **Indexed relations**: give a predicate as a list of tuples with `.relation(P, tuples)` and queries join on the stored tuples, so cost follows the size of the data instead of growing as domainᵏ for k variables.
+- **Bounded evaluation**: `{ maxSteps, timeoutMs }` on `evaluate`, `queryAssignments` and `counterexamples` puts a hard ceiling on the work done for an untrusted or expensive formula.
+- **Safe decoding**: `decodeFormula(json, signature)` turns untyped data into a validated `Formula` or a list of diagnostics with paths.
 
 ## Install
 
@@ -24,6 +27,7 @@ import {
   forall, exists, implies, and, eq,
   print, tptpProblem,
   defineModel, evaluate, queryAssignments, counterexamples, v,
+  decodeFormula,
 } from "@quokkaquery/fol";
 
 type PersonId = "socrates" | "plato";
@@ -85,10 +89,23 @@ counterexamples(everyoneIsTwo, model);
 //   violations: [{ x: "plato", n: 1 }],
 //   tuples: [["plato", 1]],
 //   truncated: false,
+//   exhausted: false,
+//   steps: 20,
 // }
+
+// Give large predicates as tuple relations so queries join on the data:
+const Knows = predicate("Knows", Person, Person);
+const social = model.relation(Knows, [["socrates", "plato"]]);
+const [a, b] = [v(Person, "a"), v(Person, "b")];
+queryAssignments([a, b], Knows(a, b), social, { maxSteps: 10_000 });
+// rows: [["socrates", "plato"]], exhausted: false
 
 // Assemble a formal sorted Signature for static AST validation:
 const sig = signature({ consts: [socrates, two], fns: [plus], preds: [Human, Mortal, Age] });
+
+// Validate a formula loaded from storage (or produced by a model) before using it:
+const decoded = decodeFormula(JSON.parse(JSON.stringify(rule)), sig, { requireClosed: true });
+if (!decoded.ok) console.log(decoded.diagnostics); // each has code, symbol, message, and a path for shape errors
 ```
 
 ## Typed Building Blocks
@@ -104,13 +121,15 @@ const sig = signature({ consts: [socrates, two], fns: [plus], preds: [Human, Mor
 | Equality | `eq(a, b)`, `neq(a, b)` | `a = b`, `a != b` / `a ≠ b` (same-sort enforced) |
 | Quantifiers | `forall(Person, (x) => ...)`, `exists([[Person, "p"], Nat], (p, y) => ...)` | `forall x. ...` / `∀x. ...`, `exists p y. ...` / `∃p y. ...` |
 | Substitution | `substitute(formula, [subst(x, socrates)])` | capture-avoiding simultaneous replacement |
-| Models | `defineModel().domain(...).const(...).fn(...).pred(...)` | multi-sorted Tarski structure |
+| Models | `defineModel().domain(...).const(...).fn(...).pred(...).relation(...)` | multi-sorted Tarski structure |
 
 ## Gotchas
 
 - **Capture-free variable identity.** Every call to `v(...)`, `forall(...)`, or `exists(...)` allocates a fresh variable ID (`v1`, `v2`, ...). Nested quantifiers sharing the same label never shadow each other and print cleanly as `forall x x1. ...`.
 - **Declare `.domain(sort, [...])` before `.const(sym, value)`.** `FiniteModel.const` validates immediately via `Object.is` that `value` belongs to `domain(sym.sort)`.
 - **Herbrand constant fallback.** For string-valued domains, constants whose `name` appears in `domain(sym.sort)` resolve to `sym.name` automatically unless `defineModel({ herbrandConsts: false })` is set; non-string sorts (such as `Sort<number>`) require `.const(zero, 0)`.
+- **Relations speed up top-level conjuncts only.** A relation atom drives the search when it is a top-level conjunct of the query (or of the premise in `counterexamples`). Under a quantifier, negation or disjunction it is still answered by a fast membership test, but its variables are not enumerated from the tuples.
+- **`counterexamples(...).holds` can be `undefined`** when a budget is set and runs out before any violation is found. Check `exhausted`.
 - **Same-primitive sorts.** If two distinct sorts share `string`, runtime checks still enforce `sort.name` equality on `fn`, `predicate`, `eq`, and `subst`; use string literal unions or branded types when compile-time distinction is also desired.
 
 ## API

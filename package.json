@@ -1,6 +1,6 @@
 {
   "name": "@quokkaquery/fol",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Strongly typed many-sorted first-order logic in TypeScript — plain-data AST, sort- and arity-checked builders, ASCII/Unicode/LaTeX/TPTP printers, capture-avoiding substitution, and typed finite-model evaluation",
   "keywords": [
     "first-order-logic",

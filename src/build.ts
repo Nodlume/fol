@@ -1,3 +1,11 @@
+/**
+ * Typed construction API for many-sorted first-order formulas.
+ *
+ * Sort, symbol, and variable handles carry a phantom TypeScript domain type so that
+ * mismatched sorts can be rejected by the compiler; the term, atom, and equality
+ * constructors also compare sort names at run time before emitting the plain
+ * `Term` / `Formula` AST from `types.ts`.
+ */
 import { freshName, isConstantName, isIdentifier } from "./names.js";
 import type { Binary, Eq, Fn, FnDecl, Formula, Not, Pred, Quantifier, Signature, Term, Truth, Var } from "./types.js";
 
@@ -236,6 +244,41 @@ export function predicate<const ArgSorts extends readonly Sort<any>[]>(
   }) as PredSym<Args>;
 }
 
+function freezeReadonlySet<T>(source: Set<T>): ReadonlySet<T> {
+  const view: ReadonlySet<T> = {
+    get size() {
+      return source.size;
+    },
+    has: (value: T) => source.has(value),
+    forEach: (cb, thisArg) => {
+      for (const item of source) cb.call(thisArg, item, item, view);
+    },
+    entries: () => source.entries(),
+    keys: () => source.keys(),
+    values: () => source.values(),
+    [Symbol.iterator]: () => source[Symbol.iterator](),
+  };
+  return Object.freeze(view);
+}
+
+function freezeReadonlyMap<K, V>(source: Map<K, V>): ReadonlyMap<K, V> {
+  const view: ReadonlyMap<K, V> = {
+    get size() {
+      return source.size;
+    },
+    get: (key: K) => source.get(key),
+    has: (key: K) => source.has(key),
+    forEach: (cb, thisArg) => {
+      for (const [k, v] of source) cb.call(thisArg, v, k, view);
+    },
+    entries: () => source.entries(),
+    keys: () => source.keys(),
+    values: () => source.values(),
+    [Symbol.iterator]: () => source[Symbol.iterator](),
+  };
+  return Object.freeze(view);
+}
+
 // ── Signatures ──────────────────────────────────────────────────────────────
 
 /** Symbol handles accepted by `signature()` to assemble a many-sorted `Signature`. */
@@ -250,7 +293,10 @@ export interface SignatureSpec {
  * Assemble a sorted `Signature` from `Sort`, `ConstSym`, `FnSym`, and `PredSym` handles.
  *
  * Sorts referenced by declared constants, functions, and predicates are included automatically
- * alongside any standalone sorts listed in `spec.sorts`. Throws if any symbol name is declared twice.
+ * alongside any standalone sorts listed in `spec.sorts`. Throws if any constant, function, or
+ * predicate name is declared twice (they share one namespace), if a name is not a valid
+ * identifier / constant name, if a function handle has no argument sorts, or if a sort entry
+ * is not a `Sort` handle.
  */
 export function signature(spec: SignatureSpec = {}): Signature {
   const sorts = new Set<string>();
@@ -276,7 +322,7 @@ export function signature(spec: SignatureSpec = {}): Signature {
     if (!isConstantName(c.name)) throw new Error(`"${c.name}" is not a valid constant name`);
     ensureUniqueSymbol(c.name);
     const ret = registerSort(c.sort);
-    fns.set(c.name, { args: [], ret });
+    fns.set(c.name, Object.freeze({ args: Object.freeze([] as string[]), ret }));
   }
 
   for (const f of spec.fns ?? []) {
@@ -285,28 +331,37 @@ export function signature(spec: SignatureSpec = {}): Signature {
       throw new Error(`function "${f.name}" has invalid arity 0`);
     }
     ensureUniqueSymbol(f.name);
-    const args = f.argSorts.map(registerSort);
+    const args = Object.freeze(f.argSorts.map(registerSort));
     const ret = registerSort(f.retSort);
-    fns.set(f.name, { args, ret });
+    fns.set(f.name, Object.freeze({ args, ret }));
   }
 
   for (const p of spec.preds ?? []) {
     assertIdentifier(p.name, "predicate");
     ensureUniqueSymbol(p.name);
-    const args = p.argSorts.map(registerSort);
+    const args = Object.freeze(p.argSorts.map(registerSort));
     preds.set(p.name, args);
   }
 
-  return { sorts, fns, preds };
+  return Object.freeze({
+    sorts: freezeReadonlySet(sorts),
+    fns: freezeReadonlyMap(fns),
+    preds: freezeReadonlyMap(preds),
+  });
 }
 
 // ── Connectives & Same-Sort Equality ────────────────────────────────────────
 
-export const top: Truth = { kind: "true" };
-export const bottom: Truth = { kind: "false" };
+/** The constant true formula; also the result of an empty `and()`. */
+export const top: Truth = Object.freeze({ kind: "true" });
+/** The constant false formula; also the result of an empty `or()`. */
+export const bottom: Truth = Object.freeze({ kind: "false" });
 
+/** Negation `¬arg`. Formulas are untyped, so no sort checking happens here. */
 export const not = (arg: Formula): Not => ({ kind: "not", arg });
+/** Implication `left → right`; operand order is significant. */
 export const implies = (left: Formula, right: Formula): Binary => ({ kind: "implies", left, right });
+/** Biconditional `left ↔ right`. */
 export const iff = (left: Formula, right: Formula): Binary => ({ kind: "iff", left, right });
 
 /** Conjunction folded to the left. `and()` is `top`; `and(a)` is `a`. */
@@ -321,7 +376,11 @@ export function or(...formulas: Formula[]): Formula {
   return formulas.reduce((left, right) => ({ kind: "or", left, right }));
 }
 
-/** Same-sort equality `left = right`. Cross-sort comparisons fail at both compile time and run time. */
+/**
+ * Same-sort equality `left = right`. Throws a `TypeError` if either argument is not an `Expr` or
+ * the sort names differ; the compiler also rejects the call when the two sorts carry distinct
+ * domain types (sorts sharing a domain type, e.g. two `Sort<unknown>`, are only caught at run time).
+ */
 export function eq<T>(left: Expr<T>, right: Expr<NoInfer<T>>): Eq {
   if (!isExpr(left) || !isExpr(right)) {
     throw new TypeError("eq expects two typed Expr arguments");
@@ -434,7 +493,14 @@ function quantify(
   };
 }
 
-/** Universal quantification over one or more sorted variables. */
+/**
+ * Universal quantification over one or more sorted variables.
+ *
+ * The single-sort form labels its variable `x` unless a label is given. The binder-array form
+ * nests one quantifier per binder with the first binder outermost, gives unlabeled binders
+ * default labels from `DEFAULT_BINDER_LABELS` that avoid explicit labels in the same array,
+ * and throws on an empty array.
+ */
 export function forall<T>(s: Sort<T>, body: (x: VarExpr<T>) => Formula): Formula;
 export function forall<T>(s: Sort<T>, label: string, body: (x: VarExpr<T>) => Formula): Formula;
 export function forall<const Binders extends readonly BinderSpec[]>(
@@ -449,7 +515,11 @@ export function forall(
   return quantify("forall", first, second, third);
 }
 
-/** Existential quantification over one or more sorted variables. */
+/**
+ * Existential quantification over one or more sorted variables.
+ *
+ * Accepts the same overloads, default labels, and binder nesting order as `forall`.
+ */
 export function exists<T>(s: Sort<T>, body: (x: VarExpr<T>) => Formula): Formula;
 export function exists<T>(s: Sort<T>, label: string, body: (x: VarExpr<T>) => Formula): Formula;
 export function exists<const Binders extends readonly BinderSpec[]>(
