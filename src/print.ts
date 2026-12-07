@@ -84,13 +84,15 @@ export function tptpProblem(problem: TptpProblem): string {
   const sorts = new Set<string>(problem.signature?.sorts ?? []);
   const usedSymbolNames = new Set<string>();
   const fnDecls = new Map<string, FnDecl>();
+  const predDecls = new Map<string, (string | undefined)[]>();
   if (problem.signature) {
     for (const [name, decl] of problem.signature.fns) {
       usedSymbolNames.add(name);
       fnDecls.set(name, decl);
     }
-    for (const name of problem.signature.preds.keys()) {
+    for (const [name, argSorts] of problem.signature.preds) {
       usedSymbolNames.add(name);
+      predDecls.set(name, [...argSorts]);
     }
   }
 
@@ -100,6 +102,9 @@ export function tptpProblem(problem: TptpProblem): string {
       return boundSorts.get(t.name) ?? t.sort;
     }
     if (t.kind !== "fn") throw unknownAstError("term", t);
+    if (predDecls.has(t.name)) {
+      throw new Error(`Symbol "${t.name}" cannot be used as both a predicate and a function/constant`);
+    }
     usedSymbolNames.add(t.name);
     const argSorts = t.args.map((arg) => inferTermSort(arg, boundSorts));
     const retSort = t.sort ?? problem.signature?.fns.get(t.name)?.ret;
@@ -130,14 +135,44 @@ export function tptpProblem(problem: TptpProblem): string {
       case "true":
       case "false":
         return;
-      case "pred":
+      case "pred": {
+        if (fnDecls.has(f.name)) {
+          throw new Error(`Symbol "${f.name}" cannot be used as both a function/constant and a predicate`);
+        }
         usedSymbolNames.add(f.name);
-        for (const arg of f.args) inferTermSort(arg, boundSorts);
+        const argSorts = f.args.map((arg) => inferTermSort(arg, boundSorts));
+        const existing = predDecls.get(f.name);
+        if (!existing) {
+          predDecls.set(f.name, argSorts);
+        } else {
+          if (existing.length !== argSorts.length) {
+            throw new Error(
+              `Predicate "${f.name}" used with conflicting arities ${existing.length} and ${argSorts.length}`,
+            );
+          }
+          for (let i = 0; i < argSorts.length; i++) {
+            const curSort = argSorts[i];
+            const prevSort = existing[i];
+            if (curSort !== undefined && prevSort !== undefined && curSort !== prevSort) {
+              throw new Error(
+                `Argument ${i + 1} of predicate "${f.name}" used with conflicting sorts "${prevSort}" and "${curSort}"`,
+              );
+            }
+            if (prevSort === undefined && curSort !== undefined) {
+              existing[i] = curSort;
+            }
+          }
+        }
         return;
-      case "eq":
-        inferTermSort(f.left, boundSorts);
-        inferTermSort(f.right, boundSorts);
+      }
+      case "eq": {
+        const leftSort = inferTermSort(f.left, boundSorts);
+        const rightSort = inferTermSort(f.right, boundSorts);
+        if (leftSort !== undefined && rightSort !== undefined && leftSort !== rightSort) {
+          throw new Error(`Equality compares incompatible sorts "${leftSort}" and "${rightSort}"`);
+        }
         return;
+      }
       case "not":
         scanSentence(f.arg, boundSorts);
         return;

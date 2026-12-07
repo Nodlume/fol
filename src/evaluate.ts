@@ -8,7 +8,7 @@
  */
 import { isExpr, isSort, isVarExpr, sort } from "./build.js";
 import type { ConstSym, FnSym, PredSym, Sort, VarExpr } from "./build.js";
-import { freshName } from "./names.js";
+import { nextFreshName } from "./names.js";
 import { freeVarTerms, freeVars } from "./ops.js";
 import type { Formula, Term } from "./types.js";
 
@@ -476,6 +476,11 @@ export class FiniteModel {
       throw new TypeError("Expected a term object");
     }
     if (term.kind === "var") {
+      if (expectedSort !== undefined && term.sort !== expectedSort) {
+        throw new TypeError(
+          `Variable "${term.label ?? term.name}" has sort "${term.sort}", expected "${expectedSort}"`,
+        );
+      }
       if (!env.has(term.name)) {
         throw new Error(`Unbound free variable "${term.label ?? term.name}"`);
       }
@@ -491,6 +496,9 @@ export class FiniteModel {
     if (term.kind !== "fn") {
       throw new TypeError(`Unknown term kind ${JSON.stringify((term as { kind?: unknown }).kind)}`);
     }
+    if (term.sort !== undefined && expectedSort !== undefined && term.sort !== expectedSort) {
+      throw new TypeError(`Term "${term.name}" has sort "${term.sort}", expected "${expectedSort}"`);
+    }
 
     if (term.args.length === 0) {
       const explicit = this.#consts.get(term.name);
@@ -498,6 +506,11 @@ export class FiniteModel {
         if (term.sort !== undefined && explicit.sortName !== term.sort) {
           throw new Error(
             `Constant "${term.name}" was interpreted in sort "${explicit.sortName}", expected "${term.sort}"`,
+          );
+        }
+        if (expectedSort !== undefined && explicit.sortName !== expectedSort) {
+          throw new TypeError(
+            `Constant "${term.name}" was interpreted in sort "${explicit.sortName}", expected "${expectedSort}"`,
           );
         }
         const dom = this.#requireDomain(explicit.sortName);
@@ -532,6 +545,11 @@ export class FiniteModel {
     if (term.sort !== undefined && term.sort !== fnEntry.retSort) {
       throw new TypeError(
         `Function "${term.name}" has return sort "${fnEntry.retSort}", expected "${term.sort}"`,
+      );
+    }
+    if (expectedSort !== undefined && fnEntry.retSort !== expectedSort) {
+      throw new TypeError(
+        `Function "${term.name}" has return sort "${fnEntry.retSort}", expected "${expectedSort}"`,
       );
     }
     const argValues = term.args.map((arg, idx) => {
@@ -979,11 +997,17 @@ function searchAssignments(
     const relInfo = access.relationFor(f.name, f.args.length);
     if (!relInfo) continue;
     if (!f.args.every((t) => t.kind === "var" || freeVars(t).size === 0)) continue;
-    const args = f.args.map((t, idx): GeneratorArg =>
-      t.kind === "var"
-        ? { kind: "var", id: t.name }
-        : { kind: "value", value: access.evalTerm(t, new Map(), budget, relInfo.argSorts[idx]) },
-    );
+    const args = f.args.map((t, idx): GeneratorArg => {
+      if (t.kind === "var") {
+        if (t.sort !== relInfo.argSorts[idx]) {
+          throw new TypeError(
+            `Variable "${t.label ?? t.name}" has sort "${t.sort}", expected "${relInfo.argSorts[idx]}"`,
+          );
+        }
+        return { kind: "var", id: t.name };
+      }
+      return { kind: "value", value: access.evalTerm(t, new Map(), budget, relInfo.argSorts[idx]) };
+    });
     generators.push({ relation: relInfo.relation, args });
   }
   const generatorsFor = (id: string): Generator[] =>
@@ -1208,12 +1232,13 @@ export function counterexamples(
   const binders: BinderInfo[] = [];
   const seenIds = new Set<string>();
   const usedLabels = new Set<string>();
+  const labelCursors = new Map<string, number>();
   let body: Formula = sentence;
 
   while (body.kind === "forall" && !seenIds.has(body.var)) {
     seenIds.add(body.var);
     const base = body.label ?? body.var;
-    const displayLabel = !usedLabels.has(base) ? base : freshName(base, usedLabels);
+    const displayLabel = !usedLabels.has(base) ? base : nextFreshName(base, usedLabels, labelCursors);
     usedLabels.add(displayLabel);
     access.domainForSort(body.sort);
     binders.push({

@@ -348,7 +348,10 @@ describe("fol security regressions", () => {
 
     // Map-based substitute() enforces sort compatibility on decoded Fn constants
     const cityVar = v(City, "c");
-    const rightEq = (decoded.formula as { readonly right: { readonly left: Term } }).right;
+    if (decoded.formula.kind !== "and" || decoded.formula.right.kind !== "eq") {
+      throw new Error("expected decoded conjunction with equality");
+    }
+    const rightEq = decoded.formula.right;
     expect(() => substitute(LivesIn(socrates, cityVar), new Map([[cityVar.id, rightEq.left]]))).toThrow(TypeError);
 
     // 12,000-deep left-skewed conjunctions & negations run without RangeError across ops, print, and evaluate
@@ -361,5 +364,56 @@ describe("fol security regressions", () => {
     expect(print(deepAnd)).toContain("true & true");
     expect(print(deepAnd, { style: "tptp" })).toContain("$true & $true");
     expect(evaluate(deepAnd, defineModel())).toBe(true);
+  });
+
+  it("rejects cross-sentence predicate/equality sort mismatches in tptpProblem() and cross-sort evaluation on overlapping domains", () => {
+    const User = sort<string>("User");
+    const Admin = sort<string>("Admin");
+    const userAlice = constant("user_alice", User);
+    const adminAlice = constant("admin_alice", Admin);
+    const CanDelete = predicate("CanDelete", Admin);
+
+    // Cross-sentence predicate sort mismatch without explicit Signature must throw in tptpProblem()
+    expect(() =>
+      tptpProblem({
+        axioms: [{ kind: "pred", name: "CanDelete", args: [adminAlice.term] }],
+        conjecture: { kind: "pred", name: "CanDelete", args: [userAlice.term] },
+      }),
+    ).toThrow(/conflicting sorts/);
+
+    // Cross-sentence equality sort mismatch via inferred fnDecls sort must throw in tptpProblem()
+    expect(() =>
+      tptpProblem({
+        axioms: [{ kind: "pred", name: "CanDelete", args: [adminAlice.term] }],
+        conjecture: {
+          kind: "eq",
+          left: { kind: "fn", name: "admin_alice", args: [] },
+          right: userAlice.term,
+        },
+      }),
+    ).toThrow(/incompatible sorts/);
+
+    // Overlapping JS runtime domains ("alice" in both User and Admin) must still reject cross-sort raw ASTs
+    const overlapping = defineModel()
+      .domain(User, ["alice", "bob"])
+      .domain(Admin, ["alice"])
+      .const(userAlice, "alice")
+      .const(adminAlice, "alice")
+      .relation(CanDelete, [["alice"]]);
+
+    expect(() =>
+      evaluate({ kind: "pred", name: "CanDelete", args: [userAlice.term] }, overlapping),
+    ).toThrow(TypeError);
+    expect(() =>
+      evaluate({ kind: "eq", left: userAlice.term, right: adminAlice.term }, overlapping),
+    ).toThrow(TypeError);
+    const uVar = v(User, "u");
+    expect(() =>
+      queryAssignments(
+        [uVar],
+        { kind: "pred", name: "CanDelete", args: [uVar.term] },
+        overlapping,
+      ),
+    ).toThrow(TypeError);
   });
 });
